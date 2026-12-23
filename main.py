@@ -1,19 +1,42 @@
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from transformers import AutoConfig, AutoModelForCausalLM, TrainingArguments, Trainer
-from datasets import load_from_disk
 import argparse
+import json
+import math
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List
-from transformers import AutoTokenizer
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from datasets import load_from_disk
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    Trainer,
+    TrainerCallback,
+    TrainingArguments,
+    set_seed,
+)
+
+NUM_POS_CLASSES = 17  # UPOS tags 0..16, see util/prepare_babylm_pos.py
+PAD_POS_ID = 16  # UPOS_MAP["X"]
+
+# Loss modes:
+#   standard      plain cross-entropy (epsilon = 0)
+#   partial       (1-eps) * CE(gold) + eps * CE(uniform over tokens sharing the gold token's *contextual* POS)
+#   class_only    CE(uniform over the contextual POS class) only (epsilon = 1)
+#   static_pos    like partial, but the class is the gold token's *static* (out-of-context) POS from vocab_pos_map
+#   random_class  like static_pos, but over a random partition of the vocab with the same class sizes
+#   label_smooth  standard label smoothing with weight eps (uniform over the whole vocab)
+MODES = ["standard", "partial", "class_only", "static_pos", "random_class", "label_smooth"]
 
 
 @dataclass
 class POSDataCollator:
     pad_token_id: int
-    pad_pos_id: int = 16  # UPOS_MAP["X"] (Unknown/Other), used as the padding tag
+    pad_pos_id: int = PAD_POS_ID
 
     def __call__(self, features: List[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
         # Find the max length in this specific batch
@@ -24,162 +47,275 @@ class POSDataCollator:
             batch["attention_mask"] = []
 
         for feature in features:
-            seq_len = len(feature["input_ids"])
-            pad_len = max_length - seq_len
-
-            # Pad input_ids with the tokenizer's pad token
-            padded_input_ids = feature["input_ids"] + [self.pad_token_id] * pad_len
-            batch["input_ids"].append(padded_input_ids)
-
-            # Pad pos_tags with '16' (the ID for "X" / None)
-            padded_pos_tags = feature["pos_tags"] + [self.pad_pos_id] * pad_len
-            batch["pos_tags"].append(padded_pos_tags)
-
-            # Pad attention_mask with 0s (ignore padding) if it exists
+            pad_len = max_length - len(feature["input_ids"])
+            batch["input_ids"].append(feature["input_ids"] + [self.pad_token_id] * pad_len)
+            batch["pos_tags"].append(feature["pos_tags"] + [self.pad_pos_id] * pad_len)
             if "attention_mask" in feature:
-                padded_mask = feature["attention_mask"] + [0] * pad_len
-                batch["attention_mask"].append(padded_mask)
+                batch["attention_mask"].append(feature["attention_mask"] + [0] * pad_len)
 
-        # Convert everything to PyTorch tensors
         return {k: torch.tensor(v, dtype=torch.long) for k, v in batch.items()}
 
 
 class ContextualPOSAwareLoss(nn.Module):
-    def __init__(self, vocab_pos_map, epsilon=0.1, vocab_size=50257):
+    def __init__(self, vocab_class_map, epsilon=0.1, num_classes=NUM_POS_CLASSES):
         super().__init__()
         self.epsilon = epsilon
+        vocab_class_map = vocab_class_map.long()
+        vocab_size = vocab_class_map.numel()
 
-        # PRE-COMPUTATION: Calculate the distributions once during setup.
-        # There are 17 UPOS tags (0 through 16).
-        precomputed = torch.zeros((17, vocab_size), dtype=torch.float32)
+        # Normalized "class-only" target distribution for each class, computed once.
+        precomputed = torch.zeros((num_classes, vocab_size), dtype=torch.float32)
+        for class_id in range(num_classes):
+            mask = (vocab_class_map == class_id).float()
+            precomputed[class_id] = mask / mask.sum().clamp(min=1.0)
 
-        for tag_id in range(17):
-            mask = (vocab_pos_map == tag_id).float()
-            counts = mask.sum().clamp(min=1.0)
-            # Store the normalized "class-only" distribution for this tag
-            precomputed[tag_id] = mask / counts
+        # Buffers move to the GPU with the module.
+        self.register_buffer("precomputed_class_dists", precomputed)
+        self.register_buffer("vocab_class_map", vocab_class_map)
+        # A class with no vocab members has an all-zero target, i.e. zero soft loss (as F.cross_entropy gives)
+        self.register_buffer("class_nonempty", (precomputed.sum(dim=1) > 0).float())
 
-            # register_buffer moves it to the GPU automatically with the model
-        self.register_buffer('precomputed_class_dists', precomputed)
+    def forward(self, logits, targets, context_tags, mode="partial"):
+        vocab_size = logits.size(-1)
+        targets = targets.reshape(-1)
 
-    def forward(self, logits, targets, context_tags, mode='partial'):
-        logits = logits.view(-1, logits.size(-1))
-        targets = targets.view(-1)
-        context_tags = torch.clamp(context_tags.view(-1), min=0, max=16)
+        if mode == "standard":
+            return F.cross_entropy(logits.reshape(-1, vocab_size), targets)
 
-        if mode == 'standard':
-            return F.cross_entropy(logits, targets)
+        if mode == "label_smooth":
+            # Equivalent to (1-eps) * CE(gold) + eps * CE(uniform over vocab)
+            return F.cross_entropy(logits.reshape(-1, vocab_size), targets, label_smoothing=self.epsilon)
 
-        base_dist = self.precomputed_class_dists[context_tags].to(logits.dtype)
+        if mode in ("static_pos", "random_class"):
+            # Class comes from the token identity, not from context
+            class_ids = self.vocab_class_map[targets]
+        else:
+            class_ids = torch.clamp(context_tags.reshape(-1), min=0, max=NUM_POS_CLASSES - 1)
 
-        if mode == 'class_only':
-            return F.cross_entropy(logits, base_dist)
+        # Memory-light form of the same loss. With z = logits and lse = logsumexp(z):
+        #   CE(gold)                      = lse - z[gold]
+        #   CE(uniform over class c)      = lse - mean_{j in c} z[j] = lse - (z @ class_dists.T)[c]
+        # This avoids materializing a [tokens, vocab] target tensor and a second log-softmax.
+        # Computed in fp32 with autocast off: one fp32 copy of the logits, shared by every term.
+        with torch.autocast(device_type=logits.device.type, enabled=False):
+            z = logits.float().reshape(-1, vocab_size)
+            lse = torch.logsumexp(z, dim=-1)
+            class_mean = (z @ self.precomputed_class_dists.T).gather(1, class_ids.unsqueeze(1)).squeeze(1)
+            loss_soft = (lse - class_mean) * self.class_nonempty[class_ids]
 
-        elif mode == 'partial':
-            # Mathematically equivalent to scattering the (1-epsilon) mass,
-            # but uses WAY less memory because F.cross_entropy with 1D targets is hyper-optimized!
-            loss_hard = F.cross_entropy(logits, targets)
-            loss_soft = F.cross_entropy(logits, base_dist)
+            if mode == "class_only":
+                return loss_soft.mean()
 
-            # Combine them based on your epsilon weight
-            return ((1.0 - self.epsilon) * loss_hard) + (self.epsilon * loss_soft)
-
-
-
+            # partial / static_pos / random_class
+            loss_hard = lse - z.gather(1, targets.unsqueeze(1)).squeeze(1)
+            return ((1.0 - self.epsilon) * loss_hard + self.epsilon * loss_soft).mean()
 
 
 class POSAwareTrainer(Trainer):
-    def __init__(self, *args, vocab_pos_map=None, mode='partial', epsilon=0.1, **kwargs):
+    def __init__(self, *args, vocab_class_map=None, mode="partial", epsilon=0.1, **kwargs):
         super().__init__(*args, **kwargs)
-        self.custom_loss = ContextualPOSAwareLoss(vocab_pos_map, epsilon).to(self.args.device)
+        self.custom_loss = ContextualPOSAwareLoss(vocab_class_map, epsilon).to(self.args.device)
         self.mode = mode
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
-        # 1. Extract our inputs
         labels = inputs.pop("labels", inputs["input_ids"].clone())
         pos_tags = inputs.pop("pos_tags")
 
-        # 2. Forward pass
         outputs = model(**inputs)
         logits = outputs.logits
 
-        # 3. Shift the logits, labels, and tags for next-token prediction
-        shift_logits = logits[..., :-1, :].contiguous()
+        # Shift for next-token prediction. No .contiguous() on the logits: the loss copies them
+        # once (to fp32) anyway, so an extra bf16 copy would only cost memory.
+        shift_logits = logits[..., :-1, :]
         shift_labels = labels[..., 1:].contiguous()
         shift_pos_tags = pos_tags[..., 1:].contiguous()
 
-        # 4. Calculate our custom loss
-        loss = self.custom_loss(shift_logits, shift_labels, shift_pos_tags, mode=self.mode)
+        # Train with the chosen objective, but always *evaluate* with plain gold-token CE,
+        # so eval_loss (and exp(eval_loss) = perplexity) is comparable across modes and epsilons.
+        mode = self.mode if model.training else "standard"
+        loss = self.custom_loss(shift_logits, shift_labels, shift_pos_tags, mode=mode)
 
         return (loss, outputs) if return_outputs else loss
+
+
+class LogSpacedCheckpointCallback(TrainerCallback):
+    """Save (and evaluate) at log-spaced steps plus every epoch boundary, for learning curves.
+
+    Trainer saves at a step whenever control.should_save is set, regardless of save_strategy.
+    """
+
+    def __init__(self, num_log_points=20, first_step=10, every_epoch=True):
+        self.num_log_points = num_log_points
+        self.first_step = first_step
+        self.every_epoch = every_epoch
+        self.save_steps = set()
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        max_steps = state.max_steps
+        steps = set()
+        if self.num_log_points > 0 and max_steps >= self.first_step:
+            pts = np.geomspace(self.first_step, max_steps, self.num_log_points)
+            steps.update(int(round(p)) for p in pts)
+        if self.every_epoch and state.num_train_epochs:
+            per_epoch = max_steps / state.num_train_epochs
+            steps.update(int(round(per_epoch * e)) for e in range(1, int(math.ceil(state.num_train_epochs)) + 1))
+        steps.add(max_steps)
+        self.save_steps = {s for s in steps if 0 < s <= max_steps}
+        print(f"Checkpoint steps ({len(self.save_steps)}): {sorted(self.save_steps)}")
+        with open(os.path.join(args.output_dir, "checkpoint_steps.json"), "w") as f:
+            json.dump(sorted(self.save_steps), f)
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if state.global_step in self.save_steps:
+            control.should_save = True
+            control.should_evaluate = True
+        return control
+
+
+class PeakMemoryCallback(TrainerCallback):
+    """Print peak GPU memory early in training and write it to peak_memory.json at the end,
+    to choose the largest micro-batch that fits."""
+
+    def __init__(self, report_steps=(1, 10, 50)):
+        self.report_steps = set(report_steps)
+
+    def _peak_gb(self):
+        return torch.cuda.max_memory_allocated() / 1024 ** 3
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if torch.cuda.is_available() and state.global_step in self.report_steps:
+            total = torch.cuda.get_device_properties(0).total_memory / 1024 ** 3
+            print(f"[step {state.global_step}] peak GPU memory: {self._peak_gb():.2f} / {total:.1f} GiB "
+                  f"(micro-batch {args.per_device_train_batch_size}, "
+                  f"gradient checkpointing {args.gradient_checkpointing})")
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if torch.cuda.is_available():
+            with open(os.path.join(args.output_dir, "peak_memory.json"), "w") as f:
+                json.dump({"peak_gib": self._peak_gb(),
+                           "per_device_train_batch_size": args.per_device_train_batch_size,
+                           "gradient_checkpointing": args.gradient_checkpointing}, f, indent=2)
+
+
+def make_run_name(mode, epsilon, seed):
+    if mode == "standard":
+        base = "standard"
+    elif mode == "class_only":
+        base = "class_only"
+    else:
+        base = f"{mode}_eps{epsilon}"
+    return f"{base}_seed{seed}"
+
+
+def build_class_map(vocab_pos_map, mode, partition_seed):
+    """The vocab -> class map the loss uses. For random_class, a random relabeling of
+    vocab_pos_map, which keeps every class's size but destroys its POS meaning."""
+    if mode != "random_class":
+        return vocab_pos_map
+    g = torch.Generator().manual_seed(partition_seed)
+    perm = torch.randperm(vocab_pos_map.numel(), generator=g)
+    return vocab_pos_map[perm].clone()
 
 
 def main():
     parser = argparse.ArgumentParser(description="BabyLM Partial Credit Training")
 
-    # Ablation Arguments
-    parser.add_argument("--mode", type=str, default="partial",
-                        choices=["standard", "partial", "class_only"],
-                        help="Loss function mode: standard (CE), partial (smoothed), or class_only")
+    # Ablation arguments
+    parser.add_argument("--mode", type=str, default="partial", choices=MODES,
+                        help="Loss function mode (see MODES in main.py)")
     parser.add_argument("--epsilon", type=float, default=0.5,
-                        help="Amount of probability mass to distribute to same-POS tokens")
+                        help="Weight of the soft target (partial / static_pos / random_class / label_smooth)")
+    parser.add_argument("--partition_seed", type=int, default=None,
+                        help="Seed for the random_class partition (default: --seed, so each seed gets its own partition)")
 
-    # Model/Data Paths
+    # Model/data paths
     parser.add_argument("--dataset_path", type=str, default="./babylm_packed_1024")
     parser.add_argument("--vocab_map_path", type=str, default="vocab_pos_map.pt")
-    parser.add_argument("--output_root", type=str, default="./results")
+    parser.add_argument("--output_root", type=str, default="/home/scratch/jm3743/partial-credit-lm/results",
+                        help="Where every run folder (checkpoints, logs, run_config.json, ...) is written")
+
+    # Held-out data (used only if the dataset has no "validation" split)
+    parser.add_argument("--val_fraction", type=float, default=0.02,
+                        help="Fraction of packed train blocks held out when no validation split exists")
+    parser.add_argument("--heldout_seed", type=int, default=0,
+                        help="Seed for the held-out split; keep it fixed across runs so all runs share it")
 
     # Hyperparameters
     parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--batch_size", type=int, default=8, help="Per-device batch size")
+    parser.add_argument("--grad_accum", type=int, default=16, help="Gradient accumulation steps")
+    parser.add_argument("--gradient_checkpointing", action="store_true",
+                        help="Recompute layer activations in backward: ~25%% slower, saves only the "
+                             "transformer-layer activations (not the logits). Off by default.")
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--seed", type=int, default=42)
 
+    # Checkpointing for learning curves
+    parser.add_argument("--num_log_checkpoints", type=int, default=20,
+                        help="Number of log-spaced checkpoints (in addition to one per epoch)")
+    parser.add_argument("--first_checkpoint_step", type=int, default=10)
+    parser.add_argument("--save_optimizer", action="store_true",
+                        help="Also save optimizer state (needed to resume; ~2x disk per checkpoint)")
+
     args = parser.parse_args()
 
-    # Set seed for reproducibility
-    torch.manual_seed(args.seed)
+    if args.mode == "standard":
+        args.epsilon = 0.0
+    elif args.mode == "class_only":
+        args.epsilon = 1.0
+    if args.partition_seed is None:
+        args.partition_seed = args.seed
 
-    # 1. Load the processed dataset
+    # Seeds python, numpy and torch before model init
+    set_seed(args.seed)
+
+    # 1. Data, with a held-out split shared by every run
     dataset = load_from_disk(args.dataset_path)
+    if "validation" in dataset:
+        train_dataset, eval_dataset = dataset["train"], dataset["validation"]
+    else:
+        split = dataset["train"].train_test_split(
+            test_size=args.val_fraction, seed=args.heldout_seed, shuffle=True)
+        train_dataset, eval_dataset = split["train"], split["test"]
+        print(f"WARNING: no 'validation' split in {args.dataset_path}; holding out "
+              f"{len(eval_dataset)} packed blocks ({args.val_fraction:.1%}, seed {args.heldout_seed}).")
 
-    # 2. Load the static vocab map
+    # 2. Vocab -> class map
     vocab_pos_map = torch.load(args.vocab_map_path)
+    vocab_class_map = build_class_map(vocab_pos_map, args.mode, args.partition_seed)
 
-    # 3. Initialize model
-    config = AutoConfig.from_pretrained(
-        "gpt2",
-        vocab_size=50257,
-        n_positions=1024,
-    )
+    # 3. Model
+    config = AutoConfig.from_pretrained("gpt2", vocab_size=50257, n_positions=1024)
     model = AutoModelForCausalLM.from_config(config)
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
 
-    custom_collator = POSDataCollator(
-        pad_token_id=tokenizer.pad_token_id,
-        pad_pos_id=16  # Assuming 16 is your 'X' tag
-    )
+    custom_collator = POSDataCollator(pad_token_id=tokenizer.pad_token_id, pad_pos_id=PAD_POS_ID)
 
-    # Construct unique output directory name
-    run_name = f"{args.mode}_eps{args.epsilon}" if args.mode == "partial" else args.mode
+    run_name = make_run_name(args.mode, args.epsilon, args.seed)
     output_dir = os.path.join(args.output_root, run_name)
+    os.makedirs(output_dir, exist_ok=True)
 
-    # 4. Define Training Arguments
+    # Record the run's settings, so eval scripts can tag results by mode / epsilon / seed
+    with open(os.path.join(output_dir, "run_config.json"), "w") as f:
+        json.dump(vars(args), f, indent=2)
+    if args.mode == "random_class":
+        torch.save(vocab_class_map, os.path.join(output_dir, "class_map.pt"))
+
+    # 4. Training arguments
     training_args = TrainingArguments(
         output_dir=output_dir,
         run_name=run_name,
         num_train_epochs=args.epochs,
+        seed=args.seed,
+        data_seed=args.seed,
 
-        # 1. THE VRAM SAVER: Drop the physical batch size dramatically
-        per_device_train_batch_size=8,
+        # Effective batch size = batch_size * grad_accum (default 8 * 16 = 128)
+        per_device_train_batch_size=args.batch_size,
+        per_device_eval_batch_size=args.batch_size,
+        gradient_accumulation_steps=args.grad_accum,
+        gradient_checkpointing=args.gradient_checkpointing,
 
-        # 2. THE MATH COMPENSATOR: Multiply this to keep your "effective" batch size large
-        # 4 (batch) * 16 (accum) = 64 Effective Batch Size
-        gradient_accumulation_steps=16,
-
-        # 3. THE ULTIMATE SAFETY NET: Trades ~10% speed for massive memory savings
-        gradient_checkpointing=True,
         label_names=["input_ids", "pos_tags"],
         dataloader_num_workers=4,
 
@@ -188,39 +324,47 @@ def main():
         warmup_steps=500,
         weight_decay=0.1,
         bf16=True,
-        eval_strategy="epoch",
-        save_strategy="epoch",
-        save_total_limit=2,
-        load_best_model_at_end=True,
-        metric_for_best_model="eval_loss",
+
+        # Saving and evaluation are driven by LogSpacedCheckpointCallback; keep every checkpoint
+        eval_strategy="no",
+        save_strategy="no",
+        save_total_limit=None,
+        save_only_model=not args.save_optimizer,
+        load_best_model_at_end=False,
+
         remove_unused_columns=False,
-        logging_steps=50,  # Lower this so you can see updates faster!
+        logging_steps=50,
     )
 
-    # 5. Initialize our Custom Trainer
-    # (Assuming POSAwareTrainer and ContextualPOSAwareLoss are defined above)
+    # 5. Trainer
     trainer = POSAwareTrainer(
         model=model,
         args=training_args,
-        train_dataset=dataset["train"],
-        eval_dataset=dataset.get("validation", dataset["train"].select(range(1000))),  # Fallback for val
-        vocab_pos_map=vocab_pos_map,
+        train_dataset=train_dataset,
+        eval_dataset=eval_dataset,
+        vocab_class_map=vocab_class_map,
         mode=args.mode,
         epsilon=args.epsilon,
         data_collator=custom_collator,
+        callbacks=[
+            LogSpacedCheckpointCallback(
+                num_log_points=args.num_log_checkpoints,
+                first_step=args.first_checkpoint_step,
+            ),
+            PeakMemoryCallback(),
+        ],
     )
 
-    if args.mode == "standard":
-        args.epsilon = 0.0
-    elif args.mode == "class_only":
-        args.epsilon = 1.0
-
-    # 6. Train!
-    print(f"--- Starting Experiment ---")
+    print("--- Starting Experiment ---")
     print(f"Mode:    {args.mode}")
     print(f"Epsilon: {args.epsilon}")
+    print(f"Seed:    {args.seed}" + (f" (partition seed {args.partition_seed})" if args.mode == "random_class" else ""))
     print(f"Output:  {output_dir}")
-    print(f"---------------------------")
+    print("---------------------------")
+
+    # Step-0 checkpoint and eval: the untrained starting point of every learning curve
+    trainer.save_model(os.path.join(output_dir, "checkpoint-0"))
+    trainer.evaluate()
 
     trainer.train()
 
