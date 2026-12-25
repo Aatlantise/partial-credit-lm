@@ -32,6 +32,10 @@ PAD_POS_ID = 16  # UPOS_MAP["X"]
 #   label_smooth  standard label smoothing with weight eps (uniform over the whole vocab)
 MODES = ["standard", "partial", "class_only", "static_pos", "random_class", "label_smooth"]
 
+# Defaults of the original runs; a run that changes one of them gets a suffix in its name
+DEFAULT_EPOCHS = 10
+DEFAULT_WARMUP_STEPS = 500
+
 
 @dataclass
 class POSDataCollator:
@@ -112,10 +116,21 @@ class ContextualPOSAwareLoss(nn.Module):
 
 
 class POSAwareTrainer(Trainer):
-    def __init__(self, *args, vocab_class_map=None, mode="partial", epsilon=0.1, **kwargs):
+    def __init__(self, *args, vocab_class_map=None, mode="partial", epsilon=0.1,
+                 eps_window=(0.0, 1.0), **kwargs):
         super().__init__(*args, **kwargs)
         self.custom_loss = ContextualPOSAwareLoss(vocab_class_map, epsilon).to(self.args.device)
         self.mode = mode
+        self.epsilon = epsilon
+        # epsilon applies only while start <= (fraction of training done) < end; 0 (plain CE) otherwise
+        self.eps_window = eps_window
+
+    def current_epsilon(self):
+        start, end = self.eps_window
+        if (start, end) == (0.0, 1.0) or not self.state.max_steps:
+            return self.epsilon
+        progress = self.state.global_step / self.state.max_steps
+        return self.epsilon if start <= progress < end else 0.0
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         labels = inputs.pop("labels", inputs["input_ids"].clone())
@@ -133,6 +148,10 @@ class POSAwareTrainer(Trainer):
         # Train with the chosen objective, but always *evaluate* with plain gold-token CE,
         # so eval_loss (and exp(eval_loss) = perplexity) is comparable across modes and epsilons.
         mode = self.mode if model.training else "standard"
+        if model.training:
+            self.custom_loss.epsilon = self.current_epsilon()
+            if self.custom_loss.epsilon == 0.0:
+                mode = "standard"  # identical to (1-0)*CE + 0*soft, and cheaper
         loss = self.custom_loss(shift_logits, shift_labels, shift_pos_tags, mode=mode)
 
         return (loss, outputs) if return_outputs else loss
@@ -144,10 +163,10 @@ class LogSpacedCheckpointCallback(TrainerCallback):
     Trainer saves at a step whenever control.should_save is set, regardless of save_strategy.
     """
 
-    def __init__(self, num_log_points=20, first_step=10, every_epoch=True):
+    def __init__(self, num_log_points=20, first_step=10, every_n_epochs=1):
         self.num_log_points = num_log_points
         self.first_step = first_step
-        self.every_epoch = every_epoch
+        self.every_n_epochs = every_n_epochs  # 0 = no epoch-boundary checkpoints
         self.save_steps = set()
 
     def on_train_begin(self, args, state, control, **kwargs):
@@ -156,9 +175,10 @@ class LogSpacedCheckpointCallback(TrainerCallback):
         if self.num_log_points > 0 and max_steps >= self.first_step:
             pts = np.geomspace(self.first_step, max_steps, self.num_log_points)
             steps.update(int(round(p)) for p in pts)
-        if self.every_epoch and state.num_train_epochs:
+        if self.every_n_epochs and state.num_train_epochs:
             per_epoch = max_steps / state.num_train_epochs
-            steps.update(int(round(per_epoch * e)) for e in range(1, int(math.ceil(state.num_train_epochs)) + 1))
+            n_epochs = int(math.ceil(state.num_train_epochs))
+            steps.update(int(round(per_epoch * e)) for e in range(self.every_n_epochs, n_epochs + 1, self.every_n_epochs))
         steps.add(max_steps)
         self.save_steps = {s for s in steps if 0 < s <= max_steps}
         print(f"Checkpoint steps ({len(self.save_steps)}): {sorted(self.save_steps)}")
@@ -197,14 +217,26 @@ class PeakMemoryCallback(TrainerCallback):
                            "gradient_checkpointing": args.gradient_checkpointing}, f, indent=2)
 
 
-def make_run_name(mode, epsilon, seed):
-    if mode == "standard":
-        base = "standard"
-    elif mode == "class_only":
-        base = "class_only"
+def make_run_name(args):
+    """e.g. partial_eps0.1_seed42. Non-default settings add suffixes, so a variant never
+    overwrites the default run: partial_eps0.1_win0-0.5_ep30_wu0.05_100M_seed42."""
+    if args.mode == "standard":
+        name = "standard"
+    elif args.mode == "class_only":
+        name = "class_only"
     else:
-        base = f"{mode}_eps{epsilon}"
-    return f"{base}_seed{seed}"
+        name = f"{args.mode}_eps{args.epsilon}"
+    if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0):
+        name += f"_win{args.eps_start_frac:g}-{args.eps_end_frac:g}"
+    if args.epochs != DEFAULT_EPOCHS:
+        name += f"_ep{args.epochs}"
+    if args.warmup_ratio is not None:
+        name += f"_wu{args.warmup_ratio:g}"
+    elif args.warmup_steps != DEFAULT_WARMUP_STEPS:
+        name += f"_wu{args.warmup_steps}steps"
+    if args.run_tag:
+        name += f"_{args.run_tag}"
+    return f"{name}_seed{args.seed}"
 
 
 def build_class_map(vocab_pos_map, mode, partition_seed):
@@ -227,12 +259,20 @@ def main():
                         help="Weight of the soft target (partial / static_pos / random_class / label_smooth)")
     parser.add_argument("--partition_seed", type=int, default=None,
                         help="Seed for the random_class partition (default: --seed, so each seed gets its own partition)")
+    parser.add_argument("--eps_start_frac", type=float, default=0.0,
+                        help="Apply epsilon only from this fraction of training on (plain CE before)")
+    parser.add_argument("--eps_end_frac", type=float, default=1.0,
+                        help="Apply epsilon only up to this fraction of training (plain CE after)")
 
     # Model/data paths
     parser.add_argument("--dataset_path", type=str, default="./babylm_packed_1024")
     parser.add_argument("--vocab_map_path", type=str, default="vocab_pos_map.pt")
     parser.add_argument("--output_root", type=str, default="/home/scratch/jm3743/partial-credit-lm/results",
                         help="Where every run folder (checkpoints, logs, run_config.json, ...) is written")
+    parser.add_argument("--run_tag", type=str, default="",
+                        help="Extra label in the run name, e.g. 100M for the 100M-word track")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Allow writing into a run folder that already has checkpoints")
 
     # Held-out data (used only if the dataset has no "validation" split)
     parser.add_argument("--val_fraction", type=float, default=0.02,
@@ -241,7 +281,10 @@ def main():
                         help="Seed for the held-out split; keep it fixed across runs so all runs share it")
 
     # Hyperparameters
-    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--epochs", type=int, default=DEFAULT_EPOCHS)
+    parser.add_argument("--warmup_steps", type=int, default=DEFAULT_WARMUP_STEPS)
+    parser.add_argument("--warmup_ratio", type=float, default=None,
+                        help="Warmup as a fraction of all optimizer steps (overrides --warmup_steps)")
     parser.add_argument("--batch_size", type=int, default=8, help="Per-device batch size")
     parser.add_argument("--grad_accum", type=int, default=16, help="Gradient accumulation steps")
     parser.add_argument("--gradient_checkpointing", action="store_true",
@@ -251,9 +294,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
 
     # Checkpointing for learning curves
-    parser.add_argument("--num_log_checkpoints", type=int, default=20,
+    parser.add_argument("--num_log_checkpoints", type=int, default=10,
                         help="Number of log-spaced checkpoints (in addition to one per epoch)")
     parser.add_argument("--first_checkpoint_step", type=int, default=10)
+    parser.add_argument("--checkpoint_every_n_epochs", type=int, default=1,
+                        help="Also checkpoint every N epochs (0 = only the log-spaced ones and the last step)")
     parser.add_argument("--save_optimizer", action="store_true",
                         help="Also save optimizer state (needed to resume; ~2x disk per checkpoint)")
 
@@ -265,6 +310,10 @@ def main():
         args.epsilon = 1.0
     if args.partition_seed is None:
         args.partition_seed = args.seed
+    if not 0.0 <= args.eps_start_frac < args.eps_end_frac <= 1.0:
+        parser.error("need 0 <= --eps_start_frac < --eps_end_frac <= 1")
+    if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0) and args.mode in ("standard", "class_only"):
+        parser.error("an epsilon window needs a mode with an epsilon (partial, static_pos, random_class, label_smooth)")
 
     # Seeds python, numpy and torch before model init
     set_seed(args.seed)
@@ -292,9 +341,18 @@ def main():
 
     custom_collator = POSDataCollator(pad_token_id=tokenizer.pad_token_id, pad_pos_id=PAD_POS_ID)
 
-    run_name = make_run_name(args.mode, args.epsilon, args.seed)
+    run_name = make_run_name(args)
     output_dir = os.path.join(args.output_root, run_name)
+    if os.path.isdir(output_dir) and any(d.startswith("checkpoint-") for d in os.listdir(output_dir)) \
+            and not args.overwrite:
+        raise SystemExit(f"{output_dir} already has checkpoints; pass --overwrite to train into it anyway.")
     os.makedirs(output_dir, exist_ok=True)
+
+    # Warmup, as steps (computed here rather than with TrainingArguments' ratio, which varies by version)
+    steps_per_epoch = max(math.ceil(len(train_dataset) / args.batch_size) // args.grad_accum, 1)
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = int(round(args.warmup_ratio * total_steps)) if args.warmup_ratio is not None else args.warmup_steps
+    args.total_steps_estimate, args.warmup_steps_used = total_steps, warmup_steps
 
     # Record the run's settings, so eval scripts can tag results by mode / epsilon / seed
     with open(os.path.join(output_dir, "run_config.json"), "w") as f:
@@ -321,7 +379,7 @@ def main():
 
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
-        warmup_steps=500,
+        warmup_steps=warmup_steps,
         weight_decay=0.1,
         bf16=True,
 
@@ -345,11 +403,13 @@ def main():
         vocab_class_map=vocab_class_map,
         mode=args.mode,
         epsilon=args.epsilon,
+        eps_window=(args.eps_start_frac, args.eps_end_frac),
         data_collator=custom_collator,
         callbacks=[
             LogSpacedCheckpointCallback(
                 num_log_points=args.num_log_checkpoints,
                 first_step=args.first_checkpoint_step,
+                every_n_epochs=args.checkpoint_every_n_epochs,
             ),
             PeakMemoryCallback(),
         ],
@@ -357,14 +417,19 @@ def main():
 
     print("--- Starting Experiment ---")
     print(f"Mode:    {args.mode}")
-    print(f"Epsilon: {args.epsilon}")
+    print(f"Epsilon: {args.epsilon}" + (f" (only during {args.eps_start_frac:g}-{args.eps_end_frac:g} of training)"
+                                        if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0) else ""))
+    print(f"Steps:   ~{total_steps} ({args.epochs} epochs), warmup {warmup_steps}")
     print(f"Seed:    {args.seed}" + (f" (partition seed {args.partition_seed})" if args.mode == "random_class" else ""))
     print(f"Output:  {output_dir}")
     print("---------------------------")
 
     # Step-0 checkpoint and eval: the untrained starting point of every learning curve
+    # (train() starts a fresh log history, so the step-0 eval is saved to its own file)
     trainer.save_model(os.path.join(output_dir, "checkpoint-0"))
-    trainer.evaluate()
+    step0_metrics = trainer.evaluate()
+    with open(os.path.join(output_dir, "eval_step0.json"), "w") as f:
+        json.dump({"step": 0, **step0_metrics}, f, indent=2)
 
     trainer.train()
 
