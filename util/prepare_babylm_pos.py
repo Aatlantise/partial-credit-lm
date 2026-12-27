@@ -9,6 +9,9 @@
 
   # static vocab -> POS map (depends only on the GPT-2 vocab, so one map serves every dataset)
   python util/prepare_babylm_pos.py vocab_map
+
+  # static vocab -> POS x Number x Gender map (classes like NOUN-Number=Plur)
+  python util/prepare_babylm_pos.py vocab_feat_map
 """
 import argparse
 
@@ -139,6 +142,59 @@ def build_static_vocab_map(output_path):
     print(f"Success! '{output_path}' created.")
 
 
+def feature_class_name(pos, morph, features):
+    """e.g. NOUN-Number=Plur, PRON-Number=Sing-Gender=Fem, VERB (no listed feature present)."""
+    parts = [pos]
+    for feat in features:
+        values = morph.get(feat)
+        if values:
+            parts.append(f"{feat}={'|'.join(values)}")
+    return "-".join(parts)
+
+
+def build_vocab_feature_map(output_path, features):
+    """Like build_static_vocab_map, but each class is UPOS plus morphological features
+    (default Number and Gender): NOUN-Number=Sing and NOUN-Number=Plur become different classes,
+    so partial credit no longer flows between singular and plural (or masculine and feminine) forms.
+
+    Writes the [vocab] class-id tensor to output_path and the class names to <output_path>.json.
+    Use with main.py --mode static_pos (or random_class) --vocab_map_path <output_path>.
+    """
+    import json
+    from collections import Counter
+
+    nlp = spacy.load("en_core_web_sm", disable=["ner", "parser", "lemmatizer"])
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER_NAME)
+    vocab = tokenizer.get_vocab()
+
+    names = ["X"] * tokenizer.vocab_size
+    print(f"Mapping {tokenizer.vocab_size} tokens to POS + {'/'.join(features)} classes...")
+    for token_str, token_id in tqdm(vocab.items()):
+        clean_token = token_str.replace('Ġ', '').strip()
+        if not clean_token:
+            continue
+        if not any(char.isalnum() for char in clean_token):
+            names[token_id] = "PUNCT"
+            continue
+        doc = nlp(clean_token)
+        if len(doc) > 0:
+            pos = doc[0].pos_ if doc[0].pos_ in UPOS_MAP else "X"
+            names[token_id] = feature_class_name(pos, doc[0].morph, features)
+
+    # Class ids: UPOS order first, then feature values alphabetically, so ids are stable across rebuilds
+    class_names = sorted(set(names), key=lambda n: (UPOS_MAP[n.split("-")[0]], n))
+    ids = {n: i for i, n in enumerate(class_names)}
+    torch.save(torch.tensor([ids[n] for n in names], dtype=torch.long), output_path)
+    with open(output_path + ".json", "w") as f:
+        json.dump(class_names, f, indent=1)
+
+    counts = Counter(names)
+    print(f"{len(class_names)} classes:")
+    for n in class_names:
+        print(f"  {ids[n]:3d} {n:40s} {counts[n]:6d} tokens")
+    print(f"Saved '{output_path}' and '{output_path}.json'.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="POS tagging for partial-credit training")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -155,10 +211,17 @@ def main():
     vm = sub.add_parser("vocab_map", help="Build the static vocab -> POS map")
     vm.add_argument("--output_path", default="vocab_pos_map.pt")
 
+    fm = sub.add_parser("vocab_feat_map", help="Build a static vocab -> POS+features map (e.g. NOUN-Number=Plur)")
+    fm.add_argument("--output_path", default="vocab_pos_number_gender_map.pt")
+    fm.add_argument("--features", nargs="+", default=["Number", "Gender"],
+                    help="UD morphological features that split POS classes")
+
     args = parser.parse_args()
     if args.command == "tag":
         prepare_babylm_pos(args.dataset_name, args.output_dir, args.num_proc, args.batch_size,
                            args.max_length or None)
+    elif args.command == "vocab_feat_map":
+        build_vocab_feature_map(args.output_path, args.features)
     else:
         build_static_vocab_map(args.output_path)
 

@@ -35,6 +35,10 @@ MODES = ["standard", "partial", "class_only", "static_pos", "random_class", "lab
 # Defaults of the original runs; a run that changes one of them gets a suffix in its name
 DEFAULT_EPOCHS = 10
 DEFAULT_WARMUP_STEPS = 500
+DEFAULT_VOCAB_MAP = "vocab_pos_map.pt"
+DEFAULT_MODEL_CONFIG = "gpt2"
+DEFAULT_LR = 5e-4
+GPT2_CONFIGS = ["gpt2", "gpt2-medium", "gpt2-large"]
 
 
 @dataclass
@@ -61,11 +65,13 @@ class POSDataCollator:
 
 
 class ContextualPOSAwareLoss(nn.Module):
-    def __init__(self, vocab_class_map, epsilon=0.1, num_classes=NUM_POS_CLASSES):
+    def __init__(self, vocab_class_map, epsilon=0.1):
         super().__init__()
         self.epsilon = epsilon
         vocab_class_map = vocab_class_map.long()
         vocab_size = vocab_class_map.numel()
+        # UPOS maps have 17 classes; POS x feature maps (static modes only) have more
+        num_classes = max(NUM_POS_CLASSES, int(vocab_class_map.max()) + 1)
 
         # Normalized "class-only" target distribution for each class, computed once.
         precomputed = torch.zeros((num_classes, vocab_size), dtype=torch.float32)
@@ -219,7 +225,8 @@ class PeakMemoryCallback(TrainerCallback):
 
 def make_run_name(args):
     """e.g. partial_eps0.1_seed42. Non-default settings add suffixes, so a variant never
-    overwrites the default run: partial_eps0.1_win0-0.5_ep30_wu0.05_100M_seed42."""
+    overwrites the default run, e.g. partial_eps0.1_win0-0.5_ep30_wu0.05_100M_seed42,
+    static_pos_eps0.1_map-pos_number_gender_seed42, standard_gpt2-medium_lr0.0003_seed42."""
     if args.mode == "standard":
         name = "standard"
     elif args.mode == "class_only":
@@ -228,6 +235,16 @@ def make_run_name(args):
         name = f"{args.mode}_eps{args.epsilon}"
     if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0):
         name += f"_win{args.eps_start_frac:g}-{args.eps_end_frac:g}"
+    map_name = os.path.basename(args.vocab_map_path)
+    if map_name != DEFAULT_VOCAB_MAP:
+        stem = os.path.splitext(map_name)[0]
+        stem = stem[len("vocab_"):] if stem.startswith("vocab_") else stem
+        stem = stem[:-len("_map")] if stem.endswith("_map") else stem
+        name += f"_map-{stem}"  # vocab_pos_number_gender_map.pt -> _map-pos_number_gender
+    if args.model_config != DEFAULT_MODEL_CONFIG:
+        name += f"_{args.model_config}"
+    if args.lr != DEFAULT_LR:
+        name += f"_lr{args.lr:g}"
     if args.epochs != DEFAULT_EPOCHS:
         name += f"_ep{args.epochs}"
     if args.warmup_ratio is not None:
@@ -265,8 +282,13 @@ def main():
                         help="Apply epsilon only up to this fraction of training (plain CE after)")
 
     # Model/data paths
+    parser.add_argument("--model_config", type=str, default=DEFAULT_MODEL_CONFIG, choices=GPT2_CONFIGS,
+                        help="GPT-2 architecture to train from scratch (same tokenizer for all). "
+                             "Larger models usually want a lower --lr, e.g. 3e-4 (medium), 2.5e-4 (large)")
     parser.add_argument("--dataset_path", type=str, default="./babylm_packed_1024")
-    parser.add_argument("--vocab_map_path", type=str, default="vocab_pos_map.pt")
+    parser.add_argument("--vocab_map_path", type=str, default=DEFAULT_VOCAB_MAP,
+                        help="vocab -> class map; a POS x feature map from "
+                             "'util/prepare_babylm_pos.py vocab_feat_map' works with static_pos / random_class")
     parser.add_argument("--output_root", type=str, default="/home/scratch/jm3743/partial-credit-lm/results",
                         help="Where every run folder (checkpoints, logs, run_config.json, ...) is written")
     parser.add_argument("--run_tag", type=str, default="",
@@ -290,7 +312,7 @@ def main():
     parser.add_argument("--gradient_checkpointing", action="store_true",
                         help="Recompute layer activations in backward: ~25%% slower, saves only the "
                              "transformer-layer activations (not the logits). Off by default.")
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--seed", type=int, default=42)
 
     # Checkpointing for learning curves
@@ -331,10 +353,15 @@ def main():
 
     # 2. Vocab -> class map
     vocab_pos_map = torch.load(args.vocab_map_path)
+    num_map_classes = int(vocab_pos_map.max()) + 1
+    if num_map_classes > NUM_POS_CLASSES and args.mode in ("partial", "class_only"):
+        raise SystemExit(f"{args.vocab_map_path} has {num_map_classes} classes, but --mode {args.mode} takes its "
+                         f"classes from the data's contextual UPOS tags (17). Use --mode static_pos or random_class.")
     vocab_class_map = build_class_map(vocab_pos_map, args.mode, args.partition_seed)
 
     # 3. Model
-    config = AutoConfig.from_pretrained("gpt2", vocab_size=50257, n_positions=1024)
+    # Architecture only (randomly initialized). Every GPT-2 size shares the tokenizer and vocab map.
+    config = AutoConfig.from_pretrained(args.model_config, vocab_size=50257, n_positions=1024)
     model = AutoModelForCausalLM.from_config(config)
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
