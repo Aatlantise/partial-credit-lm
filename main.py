@@ -30,6 +30,8 @@ PAD_POS_ID = 16  # UPOS_MAP["X"]
 #   static_pos    like partial, but the class is the gold token's *static* (out-of-context) POS from vocab_pos_map
 #   random_class  like static_pos, but over a random partition of the vocab with the same class sizes
 #   label_smooth  standard label smoothing with weight eps (uniform over the whole vocab)
+# --credit_positions word_initial (partial / static_pos / random_class): credit only at word starts;
+#   continuation subwords ("iev", "able" in "Ġunbel|iev|able") get plain CE, and pools hold only word-start tokens.
 MODES = ["standard", "partial", "class_only", "static_pos", "random_class", "label_smooth"]
 
 # Defaults of the original runs; a run that changes one of them gets a suffix in its name
@@ -64,19 +66,47 @@ class POSDataCollator:
         return {k: torch.tensor(v, dtype=torch.long) for k, v in batch.items()}
 
 
+def alnum_edges(tokenizer, vocab_size):
+    """Per token id: does its text start / end with a letter or digit?
+
+    A target is a word *continuation* when it starts alphanumeric (no leading space or
+    punctuation) and the previous token ends alphanumeric: "Ġunbel" + "iev" + "able".
+    Every other position starts a word, including a word after a newline or a quote.
+    """
+    starts = torch.zeros(vocab_size, dtype=torch.bool)
+    ends = torch.zeros(vocab_size, dtype=torch.bool)
+    for token_id in range(vocab_size):
+        text = tokenizer.decode([token_id])
+        if text:
+            starts[token_id] = text[0].isalnum()
+            ends[token_id] = text[-1].isalnum()
+    return starts, ends
+
+
 class ContextualPOSAwareLoss(nn.Module):
-    def __init__(self, vocab_class_map, epsilon=0.1):
+    def __init__(self, vocab_class_map, epsilon=0.1, word_initial_only=False, starts_alnum=None, ends_alnum=None):
         super().__init__()
         self.epsilon = epsilon
+        self.word_initial_only = word_initial_only
         vocab_class_map = vocab_class_map.long()
         vocab_size = vocab_class_map.numel()
         # UPOS maps have 17 classes; POS x feature maps (static modes only) have more
         num_classes = max(NUM_POS_CLASSES, int(vocab_class_map.max()) + 1)
 
+        # With word-initial credit, pools hold only tokens that can start a word (leading space or
+        # punctuation): at a word start, a continuation piece like "able" is never a valid alternative.
+        pool_ok = torch.ones(vocab_size, dtype=torch.bool)
+        if word_initial_only:
+            if starts_alnum is None or ends_alnum is None:
+                raise ValueError("word_initial_only needs starts_alnum and ends_alnum")
+            pool_ok = ~starts_alnum
+            self.register_buffer("starts_alnum", starts_alnum)
+            self.register_buffer("ends_alnum", ends_alnum)
+
         # Normalized "class-only" target distribution for each class, computed once.
         precomputed = torch.zeros((num_classes, vocab_size), dtype=torch.float32)
         for class_id in range(num_classes):
-            mask = (vocab_class_map == class_id).float()
+            mask = ((vocab_class_map == class_id) & pool_ok).float()
             precomputed[class_id] = mask / mask.sum().clamp(min=1.0)
 
         # Buffers move to the GPU with the module.
@@ -84,8 +114,10 @@ class ContextualPOSAwareLoss(nn.Module):
         self.register_buffer("vocab_class_map", vocab_class_map)
         # A class with no vocab members has an all-zero target, i.e. zero soft loss (as F.cross_entropy gives)
         self.register_buffer("class_nonempty", (precomputed.sum(dim=1) > 0).float())
+        # Fraction of target positions that got partial credit in the last training call (for logging)
+        self.last_credit_rate = None
 
-    def forward(self, logits, targets, context_tags, mode="partial"):
+    def forward(self, logits, targets, context_tags, mode="partial", prev_tokens=None):
         vocab_size = logits.size(-1)
         targets = targets.reshape(-1)
 
@@ -113,19 +145,31 @@ class ContextualPOSAwareLoss(nn.Module):
             class_mean = (z @ self.precomputed_class_dists.T).gather(1, class_ids.unsqueeze(1)).squeeze(1)
             loss_soft = (lse - class_mean) * self.class_nonempty[class_ids]
 
-            if mode == "class_only":
-                return loss_soft.mean()
+            if not self.word_initial_only:
+                self.last_credit_rate = self.class_nonempty[class_ids].mean().detach()
+                if mode == "class_only":
+                    return loss_soft.mean()
+                # partial / static_pos / random_class
+                loss_hard = lse - z.gather(1, targets.unsqueeze(1)).squeeze(1)
+                return ((1.0 - self.epsilon) * loss_hard + self.epsilon * loss_soft).mean()
 
-            # partial / static_pos / random_class
+            # Word-initial credit: word starts get (1-eps) * CE(gold) + eps * CE(class),
+            # continuation pieces get plain CE(gold)
+            continuation = self.starts_alnum[targets] & self.ends_alnum[prev_tokens.reshape(-1)]
+            initial = (~continuation).float()
+            self.last_credit_rate = (initial * self.class_nonempty[class_ids]).mean().detach()
             loss_hard = lse - z.gather(1, targets.unsqueeze(1)).squeeze(1)
-            return ((1.0 - self.epsilon) * loss_hard + self.epsilon * loss_soft).mean()
+            return (loss_hard + initial * self.epsilon * (loss_soft - loss_hard)).mean()
 
 
 class POSAwareTrainer(Trainer):
     def __init__(self, *args, vocab_class_map=None, mode="partial", epsilon=0.1,
-                 eps_window=(0.0, 1.0), **kwargs):
+                 eps_window=(0.0, 1.0), word_initial_only=False, starts_alnum=None, ends_alnum=None, **kwargs):
         super().__init__(*args, **kwargs)
-        self.custom_loss = ContextualPOSAwareLoss(vocab_class_map, epsilon).to(self.args.device)
+        self.custom_loss = ContextualPOSAwareLoss(
+            vocab_class_map, epsilon, word_initial_only=word_initial_only,
+            starts_alnum=starts_alnum, ends_alnum=ends_alnum).to(self.args.device)
+        self._credit_sum, self._credit_n = 0.0, 0
         self.mode = mode
         self.epsilon = epsilon
         # epsilon applies only while start <= (fraction of training done) < end; 0 (plain CE) otherwise
@@ -150,6 +194,7 @@ class POSAwareTrainer(Trainer):
         shift_logits = logits[..., :-1, :]
         shift_labels = labels[..., 1:].contiguous()
         shift_pos_tags = pos_tags[..., 1:].contiguous()
+        prev_tokens = labels[..., :-1]  # the token before each target, for word-initial credit
 
         # Train with the chosen objective, but always *evaluate* with plain gold-token CE,
         # so eval_loss (and exp(eval_loss) = perplexity) is comparable across modes and epsilons.
@@ -158,9 +203,20 @@ class POSAwareTrainer(Trainer):
             self.custom_loss.epsilon = self.current_epsilon()
             if self.custom_loss.epsilon == 0.0:
                 mode = "standard"  # identical to (1-0)*CE + 0*soft, and cheaper
-        loss = self.custom_loss(shift_logits, shift_labels, shift_pos_tags, mode=mode)
+        self.custom_loss.last_credit_rate = None
+        loss = self.custom_loss(shift_logits, shift_labels, shift_pos_tags, mode=mode, prev_tokens=prev_tokens)
+        if model.training and self.custom_loss.last_credit_rate is not None:
+            self._credit_sum = self._credit_sum + self.custom_loss.last_credit_rate
+            self._credit_n += 1
 
         return (loss, outputs) if return_outputs else loss
+
+    def log(self, logs, *args, **kwargs):
+        # credit_rate: fraction of target positions that got partial credit since the last log
+        if self._credit_n and "loss" in logs:
+            logs["credit_rate"] = float(self._credit_sum / self._credit_n)
+            self._credit_sum, self._credit_n = 0.0, 0
+        super().log(logs, *args, **kwargs)
 
 
 class LogSpacedCheckpointCallback(TrainerCallback):
@@ -225,7 +281,7 @@ class PeakMemoryCallback(TrainerCallback):
 
 def make_run_name(args):
     """e.g. partial_eps0.1_seed42. Non-default settings add suffixes, so a variant never
-    overwrites the default run, e.g. partial_eps0.1_win0-0.5_ep30_wu0.05_100M_seed42,
+    overwrites the default run, e.g. partial_eps0.1_win0-0.5_wi_ep30_wu0.05_100M_seed42,
     static_pos_eps0.1_map-pos_number_gender_seed42, standard_gpt2-medium_lr0.0003_seed42."""
     if args.mode == "standard":
         name = "standard"
@@ -235,6 +291,8 @@ def make_run_name(args):
         name = f"{args.mode}_eps{args.epsilon}"
     if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0):
         name += f"_win{args.eps_start_frac:g}-{args.eps_end_frac:g}"
+    if args.credit_positions == "word_initial":
+        name += "_wi"
     map_name = os.path.basename(args.vocab_map_path)
     if map_name != DEFAULT_VOCAB_MAP:
         stem = os.path.splitext(map_name)[0]
@@ -280,6 +338,9 @@ def main():
                         help="Apply epsilon only from this fraction of training on (plain CE before)")
     parser.add_argument("--eps_end_frac", type=float, default=1.0,
                         help="Apply epsilon only up to this fraction of training (plain CE after)")
+    parser.add_argument("--credit_positions", type=str, default="all", choices=["all", "word_initial"],
+                        help="word_initial: partial credit only where a word starts (continuation subwords get "
+                             "plain CE), over pools of word-start tokens only")
 
     # Model/data paths
     parser.add_argument("--model_config", type=str, default=DEFAULT_MODEL_CONFIG, choices=GPT2_CONFIGS,
@@ -336,6 +397,8 @@ def main():
         parser.error("need 0 <= --eps_start_frac < --eps_end_frac <= 1")
     if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0) and args.mode in ("standard", "class_only"):
         parser.error("an epsilon window needs a mode with an epsilon (partial, static_pos, random_class, label_smooth)")
+    if args.credit_positions == "word_initial" and args.mode not in ("partial", "static_pos", "random_class"):
+        parser.error("--credit_positions word_initial needs --mode partial, static_pos or random_class")
 
     # Seeds python, numpy and torch before model init
     set_seed(args.seed)
@@ -365,6 +428,11 @@ def main():
     model = AutoModelForCausalLM.from_config(config)
     tokenizer = AutoTokenizer.from_pretrained("gpt2")
     tokenizer.pad_token = tokenizer.eos_token
+
+    starts_alnum = ends_alnum = None
+    if args.credit_positions == "word_initial":
+        starts_alnum, ends_alnum = alnum_edges(tokenizer, vocab_class_map.numel())
+        print(f"Word-initial credit: {int((~starts_alnum).sum())} of {starts_alnum.numel()} tokens can start a word")
 
     custom_collator = POSDataCollator(pad_token_id=tokenizer.pad_token_id, pad_pos_id=PAD_POS_ID)
 
@@ -431,6 +499,9 @@ def main():
         mode=args.mode,
         epsilon=args.epsilon,
         eps_window=(args.eps_start_frac, args.eps_end_frac),
+        word_initial_only=args.credit_positions == "word_initial",
+        starts_alnum=starts_alnum,
+        ends_alnum=ends_alnum,
         data_collator=custom_collator,
         callbacks=[
             LogSpacedCheckpointCallback(
@@ -446,6 +517,7 @@ def main():
     print(f"Mode:    {args.mode}")
     print(f"Epsilon: {args.epsilon}" + (f" (only during {args.eps_start_frac:g}-{args.eps_end_frac:g} of training)"
                                         if (args.eps_start_frac, args.eps_end_frac) != (0.0, 1.0) else ""))
+    print(f"Credit:  {args.credit_positions} positions")
     print(f"Steps:   ~{total_steps} ({args.epochs} epochs), warmup {warmup_steps}")
     print(f"Seed:    {args.seed}" + (f" (partition seed {args.partition_seed})" if args.mode == "random_class" else ""))
     print(f"Output:  {output_dir}")

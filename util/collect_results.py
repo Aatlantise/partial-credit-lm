@@ -4,6 +4,7 @@
   python util/collect_results.py --out my_results.csv
 
 Columns: run, mode, epsilon, seed, eps_window, epochs, warmup_steps, run_tag, dataset, model, lr, class_map,
+         credit_positions,
          step, benchmark, task, metric, value, stderr
   benchmark = "blimp" (or another lm-eval task): one row per subtask and metric. The row with
               task == "blimp" is lm-eval's aggregate over all subtasks.
@@ -24,7 +25,7 @@ SCRATCH = "/home/scratch/jm3743/partial-credit-lm"
 # Eval results are small: keep them out of scratch, which may purge old files
 PERSIST = "/home/jm3743/partial_credit_lm"
 RUN_FIELDS = ["run", "mode", "epsilon", "seed", "eps_window", "epochs", "warmup_steps", "run_tag", "dataset",
-              "model", "lr", "class_map"]
+              "model", "lr", "class_map", "credit_positions"]
 FIELDS = RUN_FIELDS + ["step", "benchmark", "task", "metric", "value", "stderr"]
 # Fields lm-eval stores next to the metrics (sample_len = number of items in the subtask)
 NON_METRIC_KEYS = {"alias", "sample_len", "samples", "name"}
@@ -53,6 +54,7 @@ def run_info(results_root, run_name, fallback=None):
         "model": cfg.get("model_config", "gpt2"),
         "lr": cfg.get("lr"),
         "class_map": os.path.basename(str(cfg.get("vocab_map_path", "vocab_pos_map.pt"))),
+        "credit_positions": cfg.get("credit_positions", "all"),
     }
 
 
